@@ -1,0 +1,176 @@
+config {
+  type: "table",
+  schema: "ai",
+  name: "alert_triage_queue",
+  description: "AI layer - suspicious transactions enriched with multi-dimensional anomaly signals (merchant, category, age group, city, state, night-time) and a dynamic urgency tier. Feeds the Alert Triage Agent.",
+  bigquery: {
+    partitionBy: "DATE(trans_timestamp)",
+    clusterBy: ["urgency_tier"]
+  },
+  columns: {
+    trans_num: "Unique transaction identifier (Primary Key)",
+    trans_timestamp: "Timestamp of the transaction",
+    merchant: "Merchant name",
+    category: "Transaction category",
+    customer_age_group: "Age group bucket of the customer",
+    customer_city: "City of the customer",
+    customer_state: "State of the customer",
+    trans_hour: "Hour of day the transaction occurred (0-23)",
+    is_night: "1 if the transaction occurred during night hours, 0 otherwise",
+    fraud_probability: "Model-predicted fraud probability (0-1)",
+    signal_count: "Number of distinct anomaly dimensions this transaction matches",
+    pattern_signals: "Array of anomaly signals this transaction is part of, each with dimension, value and how many suspicious transactions share it that day",
+    urgency_tier: "Triage priority: CRITICAL, MEDIUM or LOW"
+  }
+}
+
+-- ===== ספי סף להגדרת "דפוס חריג" לכל ממד =====
+-- ערכי פתיחה שרירותיים - מומלץ לכייל לפי התפלגות אמיתית בנתונים
+js {
+  const MIN_MERCHANT_SIGNAL   = 3;
+  const MIN_CATEGORY_SIGNAL   = 5;
+  const MIN_AGE_GROUP_SIGNAL  = 5;
+  const MIN_CITY_SIGNAL       = 3;
+  const MIN_STATE_SIGNAL      = 5;
+  const MIN_NIGHT_SIGNAL      = 5;
+}
+
+-- שלב 1: שליפת טרנזקציות חשודות בלבד, עם כל הממדים הרלוונטיים לזיהוי דפוסים
+WITH suspicious_transactions AS (
+  SELECT
+    p.trans_num,
+    t.trans_timestamp,
+    t.merchant,
+    t.category,
+    t.customer_age_group,
+    t.customer_city,
+    t.customer_state,
+    t.trans_hour,
+    t.is_night,
+    p.fraud_probability
+  FROM ${ref("predict_fraud_scores")} AS p
+  INNER JOIN ${ref("fct_transactions_ml")} AS t
+    ON p.trans_num = t.trans_num
+  WHERE p.fraud_probability >= 0.3
+),
+
+-- שלב 2: לכל ממד בנפרד - ספירת טרנזקציות חשודות שחולקות אותו ערך, באותו יום
+merchant_signals AS (
+  SELECT DATE(trans_timestamp) AS day, 'merchant' AS dimension, merchant AS value, COUNT(*) AS signal_count
+  FROM suspicious_transactions
+  GROUP BY day, merchant
+  HAVING COUNT(*) >= ${MIN_MERCHANT_SIGNAL}
+),
+
+category_signals AS (
+  SELECT DATE(trans_timestamp) AS day, 'category' AS dimension, category AS value, COUNT(*) AS signal_count
+  FROM suspicious_transactions
+  GROUP BY day, category
+  HAVING COUNT(*) >= ${MIN_CATEGORY_SIGNAL}
+),
+
+age_group_signals AS (
+  SELECT DATE(trans_timestamp) AS day, 'age_group' AS dimension, customer_age_group AS value, COUNT(*) AS signal_count
+  FROM suspicious_transactions
+  GROUP BY day, customer_age_group
+  HAVING COUNT(*) >= ${MIN_AGE_GROUP_SIGNAL}
+),
+
+city_signals AS (
+  SELECT DATE(trans_timestamp) AS day, 'city' AS dimension, customer_city AS value, COUNT(*) AS signal_count
+  FROM suspicious_transactions
+  GROUP BY day, customer_city
+  HAVING COUNT(*) >= ${MIN_CITY_SIGNAL}
+),
+
+state_signals AS (
+  SELECT DATE(trans_timestamp) AS day, 'state' AS dimension, customer_state AS value, COUNT(*) AS signal_count
+  FROM suspicious_transactions
+  GROUP BY day, customer_state
+  HAVING COUNT(*) >= ${MIN_STATE_SIGNAL}
+),
+
+-- is_night הוא 1/0 (INT64) ולא בוליאני - ההשוואה המפורשת = 1 הכרחית
+night_signals AS (
+  SELECT DATE(trans_timestamp) AS day, 'night_time' AS dimension, 'night-time' AS value, COUNT(*) AS signal_count
+  FROM suspicious_transactions
+  WHERE is_night = 1
+  GROUP BY day
+  HAVING COUNT(*) >= ${MIN_NIGHT_SIGNAL}
+),
+
+-- שלב 3: איחוד כל הממדים לטבלת אותות אחת
+all_signals AS (
+  SELECT * FROM merchant_signals
+  UNION ALL SELECT * FROM category_signals
+  UNION ALL SELECT * FROM age_group_signals
+  UNION ALL SELECT * FROM city_signals
+  UNION ALL SELECT * FROM state_signals
+  UNION ALL SELECT * FROM night_signals
+),
+
+-- שלב 4: "פריסת" כל טרנזקציה לשש שורות - אחת לכל ממד
+transactions_long AS (
+  SELECT
+    s.trans_num,
+    DATE(s.trans_timestamp) AS day,
+    dim.dimension,
+    dim.value
+  FROM suspicious_transactions AS s,
+  UNNEST([
+    STRUCT('merchant' AS dimension, s.merchant AS value),
+    STRUCT('category' AS dimension, s.category AS value),
+    STRUCT('age_group' AS dimension, s.customer_age_group AS value),
+    STRUCT('city' AS dimension, s.customer_city AS value),
+    STRUCT('state' AS dimension, s.customer_state AS value),
+    STRUCT('night_time' AS dimension, IF(s.is_night = 1, 'night-time', NULL) AS value)
+  ]) AS dim
+  WHERE dim.value IS NOT NULL  -- מסנן את שורת night_time כש-is_night = 0
+),
+
+-- שלב 5: JOIN רגיל (לא מתואם) בין כל שורת-ממד לבין טבלת האותות
+-- זה בדיוק החלק שה-Optimizer דרש לכתוב במפורש במקום לבצע decorrelation אוטומטי
+matched_signals AS (
+  SELECT
+    tl.trans_num,
+    sig.dimension,
+    sig.value,
+    sig.signal_count
+  FROM transactions_long AS tl
+  INNER JOIN all_signals AS sig
+    ON sig.day = tl.day
+    AND sig.dimension = tl.dimension
+    AND sig.value = tl.value
+),
+
+-- שלב 6: ריכוז חזרה למערך אחד לכל טרנזקציה
+signals_per_transaction AS (
+  SELECT
+    trans_num,
+    ARRAY_AGG(STRUCT(dimension, value, signal_count)) AS pattern_signals
+  FROM matched_signals
+  GROUP BY trans_num
+)
+
+-- שלב 7: חיבור סופי - LEFT JOIN כי לטרנזקציה בלי אותות חריגים לא תהיה שורה ב-signals_per_transaction
+SELECT
+  s.trans_num,
+  s.trans_timestamp,
+  s.merchant,
+  s.category,
+  s.customer_age_group,
+  s.customer_city,
+  s.customer_state,
+  s.trans_hour,
+  s.is_night,
+  s.fraud_probability,
+  ARRAY_LENGTH(COALESCE(sp.pattern_signals, [])) AS signal_count,
+  COALESCE(sp.pattern_signals, []) AS pattern_signals,
+  CASE
+    WHEN s.fraud_probability >= 0.8 OR ARRAY_LENGTH(COALESCE(sp.pattern_signals, [])) >= 2 THEN 'CRITICAL'
+    WHEN s.fraud_probability >= 0.5 OR ARRAY_LENGTH(COALESCE(sp.pattern_signals, [])) >= 1 THEN 'MEDIUM'
+    ELSE 'LOW'
+  END AS urgency_tier
+FROM suspicious_transactions AS s
+LEFT JOIN signals_per_transaction AS sp
+  ON s.trans_num = sp.trans_num

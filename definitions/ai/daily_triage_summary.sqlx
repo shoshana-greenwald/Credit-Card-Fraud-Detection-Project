@@ -1,0 +1,139 @@
+--מזין גם הוא את סוכן התעדוף, ברמת התקציר היומי
+config {
+  type: "table",
+  schema: "ai",
+  name: "daily_triage_summary",
+  description: "AI layer - daily rollup of the alert triage queue. Aggregates all anomaly signals detected across the day (regardless of dimension), surfaces the strongest patterns, and generates a dynamic narrative summary. Feeds dashboards and daily reports for fraud analysts/managers.",
+  dependencies: ["alert_triage_queue"],
+  bigquery: {
+    partitionBy: "day"
+  },
+  columns: {
+    day: "Calendar date this summary covers",
+    total_alerts: "Total number of suspicious transactions flagged that day",
+    critical_count: "Number of CRITICAL urgency alerts that day",
+    medium_count: "Number of MEDIUM urgency alerts that day",
+    low_count: "Number of LOW urgency alerts that day",
+    avg_fraud_probability: "Average model fraud probability across all flagged transactions that day",
+    top_signals: "Top 5 anomaly signals of the day across all dimensions (merchant, category, age group, city, state, night-time), ordered by how many suspicious transactions share them",
+    summary_text: "Human-readable narrative summary of the day's most significant fraud pattern, dynamically generated around the strongest signal regardless of which dimension it belongs to"
+  }
+}
+
+-- שלב 1: שליפת כל ההתראות של היום מתוך תור התעדוף
+WITH daily_alerts AS (
+  SELECT
+    DATE(trans_timestamp) AS day,
+    trans_num,
+    fraud_probability,
+    urgency_tier,
+    pattern_signals
+  FROM ${ref("alert_triage_queue")}
+),
+
+-- שלב 2: "פתיחת" מערך האותות של כל טרנזקציה לשורות נפרדות
+-- כל טרנזקציה יכולה להכיל כמה אותות (למשל גם merchant חריג וגם גיל חריג) - כאן מפרקים את זה לשורה לכל אות
+daily_signals_unnested AS (
+  SELECT
+    day,
+    sig.dimension,
+    sig.value,
+    sig.signal_count
+  FROM daily_alerts, UNNEST(pattern_signals) AS sig
+),
+
+-- שלב 3: הסרת כפילויות
+-- אותו אות (למשל "merchant=QuickCash, 7 טרנזקציות") מופיע פעם אחת בכל טרנזקציה שמשתייכת אליו,
+-- ולכן אם היום היו 7 טרנזקציות כאלה - האות הזה "יופיע" 7 פעמים ללא הסרת כפילויות. DISTINCT מתקן זאת.
+distinct_daily_signals AS (
+  SELECT DISTINCT day, dimension, value, signal_count
+  FROM daily_signals_unnested
+),
+
+-- שלב 4: חמשת האותות הבולטים ביותר של היום, על פני כל הממדים יחד (לא רק merchant כמו בעבר)
+top_signals_per_day AS (
+  SELECT
+    day,
+    ARRAY_AGG(
+      STRUCT(dimension, value, signal_count)
+      ORDER BY signal_count DESC
+      LIMIT 5
+    ) AS top_signals
+  FROM distinct_daily_signals
+  GROUP BY day
+),
+
+-- שלב 5: האות היחיד הכי חזק של היום - משמש לבניית משפט התקציר (summary_text)
+strongest_signal_per_day AS (
+  SELECT
+    day,
+    ARRAY_AGG(
+      STRUCT(dimension, value, signal_count)
+      ORDER BY signal_count DESC
+      LIMIT 1
+    )[OFFSET(0)] AS strongest_signal
+  FROM distinct_daily_signals
+  GROUP BY day
+),
+
+-- שלב 6: ספירות וממוצעים ברמת יום - בלי תלות באותות בכלל
+daily_counts AS (
+  SELECT
+    day,
+    COUNT(*) AS total_alerts,
+    COUNTIF(urgency_tier = 'CRITICAL') AS critical_count,
+    COUNTIF(urgency_tier = 'MEDIUM') AS medium_count,
+    COUNTIF(urgency_tier = 'LOW') AS low_count,
+    ROUND(AVG(fraud_probability), 4) AS avg_fraud_probability
+  FROM daily_alerts
+  GROUP BY day
+)
+
+-- שלב 7: חיבור הכל + בניית משפט תקציר דינמי לפי סוג האות החזק ביותר
+-- LEFT JOIN כי ייתכן יום בלי אף אות חריג (כל הטרנזקציות היו "בודדות", ללא דפוס)
+SELECT
+  dc.day,
+  dc.total_alerts,
+  dc.critical_count,
+  dc.medium_count,
+  dc.low_count,
+  dc.avg_fraud_probability,
+  COALESCE(ts.top_signals, []) AS top_signals,
+  CASE
+    WHEN ss.strongest_signal IS NULL THEN
+      FORMAT('ב-%t זוהו %d התראות הונאה חשודות, ללא דפוס חריג בולט מעבר לממוצע.',
+        dc.day, dc.total_alerts)
+
+    WHEN ss.strongest_signal.dimension = 'merchant' THEN
+      FORMAT('ב-%t זוהה ריכוז חשוד של %d טרנזקציות הונאה אצל הספק "%s", מתוך סה"כ %d התראות באותו יום.',
+        dc.day, ss.strongest_signal.signal_count, ss.strongest_signal.value, dc.total_alerts)
+
+    WHEN ss.strongest_signal.dimension = 'category' THEN
+      FORMAT('ב-%t זוהה ריכוז חשוד של %d טרנזקציות הונאה בקטגוריה "%s", מתוך סה"כ %d התראות באותו יום.',
+        dc.day, ss.strongest_signal.signal_count, ss.strongest_signal.value, dc.total_alerts)
+
+    WHEN ss.strongest_signal.dimension = 'age_group' THEN
+      FORMAT('ב-%t זוהה ריכוז חשוד של %d טרנזקציות הונאה בקרב קבוצת הגיל "%s", מתוך סה"כ %d התראות באותו יום.',
+        dc.day, ss.strongest_signal.signal_count, ss.strongest_signal.value, dc.total_alerts)
+
+        WHEN ss.strongest_signal.dimension = 'city' THEN
+      FORMAT('ב-%t זוהה ריכוז חשוד של %d טרנזקציות הונאה מלקוחות העיר "%s", מתוך סה"כ %d התראות באותו יום.',
+        dc.day, ss.strongest_signal.signal_count, ss.strongest_signal.value, dc.total_alerts)
+
+    WHEN ss.strongest_signal.dimension = 'state' THEN
+      FORMAT('ב-%t זוהה ריכוז חשוד של %d טרנזקציות הונאה מלקוחות מדינת "%s", מתוך סה"כ %d התראות באותו יום.',
+        dc.day, ss.strongest_signal.signal_count, ss.strongest_signal.value, dc.total_alerts)
+
+    WHEN ss.strongest_signal.dimension = 'night_time' THEN
+      FORMAT('ב-%t זוהה ריכוז חשוד של %d טרנזקציות הונאה בשעות הלילה, מתוך סה"כ %d התראות באותו יום.',
+        dc.day, ss.strongest_signal.signal_count, dc.total_alerts)
+
+    ELSE
+      FORMAT('ב-%t זוהו %d התראות הונאה חשודות, מתוכן דפוס בולט בממד "%s" עם %d מקרים.',
+        dc.day, dc.total_alerts, ss.strongest_signal.dimension, ss.strongest_signal.signal_count)
+  END AS summary_text
+FROM daily_counts AS dc
+LEFT JOIN top_signals_per_day AS ts
+  ON dc.day = ts.day
+LEFT JOIN strongest_signal_per_day AS ss
+  ON dc.day = ss.day

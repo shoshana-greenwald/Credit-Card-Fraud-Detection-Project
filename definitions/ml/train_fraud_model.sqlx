@@ -1,0 +1,25 @@
+--יצירת המודל שיהיה ניתן להריץ עליו תחזיות בעתיד
+config {
+  type: "operations",
+  schema: "ml",
+  name: "train_fraud_model",
+  description: "Trains a Boosted Tree Classifier to detect fraudulent transactions, using chronological train/eval split and automatic class weighting to handle the 0.52%/99.48% imbalance.",
+  dependencies: ["fct_transactions_ml"],
+  hasOutput: true
+}
+
+CREATE OR REPLACE MODEL `fraud-detection-project-2026.ml.fraud_detection_model`
+OPTIONS(
+  model_type = 'BOOSTED_TREE_CLASSIFIER',
+  input_label_cols = ['is_fraud'],
+  auto_class_weights = TRUE,
+  data_split_method = 'SEQ',
+  data_split_col = 'trans_timestamp',
+  data_split_eval_fraction = 0.2,
+  max_iterations = 50,
+  early_stop = TRUE,
+  enable_global_explain = TRUE
+) AS
+SELECT
+  * EXCEPT(trans_num, merchant, heuristic_risk_level)
+FROM ${ref("fct_transactions_ml")}

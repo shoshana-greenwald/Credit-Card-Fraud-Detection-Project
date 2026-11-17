@@ -1,0 +1,80 @@
+--מזין את סוכן ההסברה (Explainability Agent)
+config {
+  type: "table",
+  schema: "ai",
+  name: "explain_fraud_predictions",
+  description: "AI layer - per-transaction feature attributions (Shapley-based) for suspicious transactions, flattened into human-readable format. Grounding data source for the Explainability Agent.",
+  bigquery: {
+    partitionBy: "DATE(trans_timestamp)",
+    clusterBy: ["predicted_is_fraud"]
+  },
+  columns: {
+    trans_num: "Unique transaction identifier (Primary Key)",
+    merchant: "Merchant name",
+    category: "Transaction category",
+    amount: "Transaction amount",
+    trans_timestamp: "Transaction timestamp - used for table partitioning",
+    predicted_is_fraud: "Model's binary prediction (1 = fraud, 0 = legitimate) - used for table clustering",
+    fraud_probability: "Model's predicted probability of fraud (0.0 - 1.0)",
+    top_feature_1_name: "Name of the feature with the largest contribution to this prediction",
+    top_feature_1_attribution: "Signed contribution value (positive = pushed towards fraud)",
+    top_feature_2_name: "Second most influential feature",
+    top_feature_2_attribution: "Its signed contribution value",
+    top_feature_3_name: "Third most influential feature",
+    top_feature_3_attribution: "Its signed contribution value",
+    explanation_summary: "Human-readable sentence summarizing why the model flagged this transaction - fed directly into the Explainability Agent's prompt"
+  }
+}
+
+WITH suspicious AS (
+  SELECT
+    trans_num,
+    merchant,
+    category,
+    amount,
+    trans_timestamp,
+    predicted_is_fraud,
+    fraud_probability
+  FROM ${ref("predict_fraud_scores")}
+  WHERE fraud_probability >= 0.3
+),
+
+explained AS (
+  SELECT
+    trans_num,
+    top_feature_attributions
+  FROM
+    ML.EXPLAIN_PREDICT(
+      MODEL `fraud-detection-project-2026.ml.fraud_detection_model`,
+      (
+        SELECT f.* EXCEPT(heuristic_risk_level)
+        FROM ${ref("fct_transactions_ml")} f
+        INNER JOIN suspicious s USING (trans_num)
+      ),
+      STRUCT(3 AS top_k_features)
+    )
+)
+
+SELECT
+  s.trans_num,
+  s.merchant,
+  s.category,
+  s.amount,
+  s.trans_timestamp,
+  s.predicted_is_fraud,
+  s.fraud_probability,
+  e.top_feature_attributions[OFFSET(0)].feature AS top_feature_1_name,
+  ROUND(e.top_feature_attributions[OFFSET(0)].attribution, 4) AS top_feature_1_attribution,
+  e.top_feature_attributions[OFFSET(1)].feature AS top_feature_2_name,
+  ROUND(e.top_feature_attributions[OFFSET(1)].attribution, 4) AS top_feature_2_attribution,
+  e.top_feature_attributions[OFFSET(2)].feature AS top_feature_3_name,
+  ROUND(e.top_feature_attributions[OFFSET(2)].attribution, 4) AS top_feature_3_attribution,
+  CONCAT(
+    'Transaction flagged with ', CAST(ROUND(s.fraud_probability * 100, 1) AS STRING), '% fraud probability. ',
+    'Top contributing factors: ',
+    e.top_feature_attributions[OFFSET(0)].feature, ' (', CAST(ROUND(e.top_feature_attributions[OFFSET(0)].attribution, 3) AS STRING), '), ',
+    e.top_feature_attributions[OFFSET(1)].feature, ' (', CAST(ROUND(e.top_feature_attributions[OFFSET(1)].attribution, 3) AS STRING), '), ',
+    e.top_feature_attributions[OFFSET(2)].feature, ' (', CAST(ROUND(e.top_feature_attributions[OFFSET(2)].attribution, 3) AS STRING), ').'
+  ) AS explanation_summary
+FROM suspicious s
+INNER JOIN explained e USING (trans_num)

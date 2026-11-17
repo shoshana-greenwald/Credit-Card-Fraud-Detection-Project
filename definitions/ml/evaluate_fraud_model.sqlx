@@ -1,0 +1,14 @@
+--בדיקה כמה טוב המודל מזהה הונאות אמיתיות, לפי ה20% דאטה שהוא לא התאמן עליו
+config {
+  type: "operations",
+  schema: "ml",
+  name: "evaluate_fraud_model",
+  description: "Evaluates the trained fraud detection model on the held-out (chronologically later) evaluation set.",
+  dependencies: ["train_fraud_model"],
+  hasOutput: true
+}
+
+SELECT
+  *
+FROM
+  ML.EVALUATE(MODEL `fraud-detection-project-2026.ml.fraud_detection_model`)

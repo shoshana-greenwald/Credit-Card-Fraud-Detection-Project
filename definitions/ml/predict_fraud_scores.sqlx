@@ -1,0 +1,39 @@
+--ריצה על כלל הטרנזקציות
+--מפיק עבור כל שורה האם זאת הונאה או לא (בינארי) וכן ציון הסתברות רציף
+--זו הטבלה שממנה הדאשבורד וסוכן התיעדןף שואבים בפועל
+config {
+  type: "table",
+  schema: "ml",
+  name: "predict_fraud_scores",
+  description: "ML layer - model predictions for every transaction. Primary input for the Prioritization Agent and the fraud review dashboard.",
+  dependencies: ["train_fraud_model"],
+  bigquery: {
+    partitionBy: "DATE(trans_timestamp)",
+    clusterBy: ["predicted_is_fraud"]
+  },
+  columns: {
+    trans_num: "Unique transaction identifier (Primary Key)",
+    merchant: "Merchant name",
+    category: "Transaction category",
+    amount: "Transaction amount",
+    is_fraud: "Actual label (ground truth)",
+    predicted_is_fraud: "Model's predicted label (0 or 1)",
+    fraud_probability: "Model's predicted probability of fraud (0.0 - 1.0)"
+  }
+}
+
+SELECT
+  trans_num,
+  merchant,
+  category,
+  amount,
+  trans_timestamp,
+  is_fraud,
+  predicted_is_fraud,
+  (SELECT prob FROM UNNEST(predicted_is_fraud_probs) WHERE label = 1) AS fraud_probability
+
+FROM
+  ML.PREDICT(
+    MODEL `fraud-detection-project-2026.ml.fraud_detection_model`,
+    (SELECT * EXCEPT(heuristic_risk_level) FROM ${ref("fct_transactions_ml")})
+  )

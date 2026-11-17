@@ -1,0 +1,14 @@
+--בניית מטריצה החלטה
+config {
+  type: "operations",
+  schema: "ml",
+  name: "confusion_matrix_fraud_model",
+  description: "Computes the confusion matrix (TP/FP/TN/FN counts) for the fraud model on its held-out evaluation set. Feeds the Confusion Matrix widget on the dashboard.",
+  dependencies: ["train_fraud_model"],
+  hasOutput: true
+}
+
+SELECT
+  *
+FROM
+  ML.CONFUSION_MATRIX(MODEL `fraud-detection-project-2026.ml.fraud_detection_model`)
