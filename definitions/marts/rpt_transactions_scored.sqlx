@@ -1,0 +1,95 @@
+--טבלת הליבה לדשבורד התפעולי
+config {
+  type: "table",
+  schema: "marts",
+  name: "rpt_transactions_scored",
+  description: "שכבת דיווח ראשית — שורה אחת לכל עסקה, המשלבת את כל הפיצ'רים מטבלת העובדות יחד עם ציון החיזוי של מודל ה-ML. זהו מקור האמת היחיד עבור הדשבורד התפעולי (Fraud Operations) ב-Looker Studio.",
+  dependencies: ["predict_fraud_scores"],
+  tags: ["reporting", "looker"],
+  bigquery: {
+    partitionBy: "DATE(trans_timestamp)",
+    clusterBy: ["category", "merchant", "predicted_is_fraud"]
+  },
+  columns: {
+    trans_num:           "מזהה ייחודי של העסקה (מפתח ראשי של הטבלה)",
+    trans_timestamp:     "חותמת הזמן המלאה שבה בוצעה העסקה — משמשת כממד התאריך הראשי בדשבורד",
+    trans_date:          "תאריך העסקה בלבד (ללא שעה), לצורך קיבוץ וגרפי מגמה יומיים",
+    trans_hour:          "שעת היממה שבה בוצעה העסקה (0 עד 23) — פיצ'ר מרכזי לזיהוי דפוסי הונאה ליליים",
+    trans_day_of_week:   "יום בשבוע שבו בוצעה העסקה (1 = ראשון עד 7 = שבת)",
+    is_weekend:          "דגל בוליאני: האם העסקה בוצעה בסוף שבוע",
+    amount:              "סכום העסקה בדולרים",
+    category:            "קטגוריית בית העסק (לדוגמה: grocery_pos, gas_transport, shopping_net)",
+    merchant:            "שם בית העסק שבו בוצעה העסקה",
+    customer_city:       "עיר המגורים של בעל הכרטיס",
+    customer_state:      "מדינת המגורים של בעל הכרטיס (קוד דו-אותי) — משמשת לתצוגת המפה הגאוגרפית",
+    customer_age:        "גיל בעל הכרטיס בשנים במועד ביצוע העסקה",
+    customer_age_group: "Age bucket: 18-25, 26-40, 41-60, 60+",
+    city_population:            "גודל האוכלוסייה בעיר המגורים של הלקוח",
+    distance_km:         "המרחק בקילומטרים בין כתובת הלקוח למיקום בית העסק — מרחק חריג הוא אינדיקציה חזקה להונאה",
+    is_fraud:            "תווית האמת (Ground Truth): 1 = העסקה אומתה כהונאה, 0 = עסקה תקינה",
+    predicted_is_fraud:  "תחזית בינארית של המודל: 1 = המודל סימן את העסקה כחשודה, 0 = המודל אישר אותה",
+    fraud_probability:   "הסתברות ההונאה שהמודל החזיר, בטווח 0 עד 1 — ככל שגבוה יותר, כך רמת החשד גבוהה יותר",
+    model_risk_level:    "רמת סיכון מחולקת לדליים על בסיס ההסתברות: CRITICAL מעל 0.9, HIGH מעל 0.7, MEDIUM מעל 0.4, אחרת LOW",
+    prediction_outcome:  "סיווג איכות החיזוי: TP = הונאה שנתפסה, FP = התראת שווא, FN = הונאה שפוספסה, TN = עסקה תקינה שאושרה כראוי",
+    is_eval_set:         "דגל בוליאני: האם העסקה שייכת לסט הבדיקה (20% כרונולוגיים אחרונים). יש לסנן לפיו כדי לקבל מדדי מודל כנים ולא מוטים"
+  },
+  assertions: {
+    uniqueKey: ["trans_num"],
+    nonNull: ["trans_num", "trans_timestamp", "amount", "is_fraud"]
+  }
+}
+
+WITH eval_cutoff AS (
+  -- המודל אומן עם data_split_method='SEQ' ו-20% לבדיקה.
+  -- אנחנו משחזרים כאן את אותה נקודת חיתוך כרונולוגית, כדי שהדשבורד
+  -- יוכל להציג מדדי ביצועים על נתונים שהמודל לא ראה באימון.
+  SELECT APPROX_QUANTILES(trans_timestamp, 5)[OFFSET(4)] AS eval_start
+  FROM ${ref("fct_transactions_ml")}
+)
+
+SELECT
+  -- ----- מזהים וממדי זמן -----
+  f.trans_num,
+  f.trans_timestamp,
+  DATE(f.trans_timestamp)                                   AS trans_date,
+  f.trans_hour,
+  f.trans_day_of_week,
+  f.is_weekend,
+
+  -- ----- ממדים עסקיים -----
+  f.amount,
+  f.category,
+  f.merchant,
+  f.customer_city,
+  f.customer_state,
+  f.customer_age,
+  f.customer_age_group,
+  f.city_population,
+  f.distance_km,
+
+  -- ----- תווית אמת ותחזית -----
+  f.is_fraud,
+  p.predicted_is_fraud,
+  p.fraud_probability,
+
+  -- ----- שדות נגזרים לדשבורד -----
+  CASE
+    WHEN p.fraud_probability >= 0.90 THEN 'CRITICAL'
+    WHEN p.fraud_probability >= 0.70 THEN 'HIGH'
+    WHEN p.fraud_probability >= 0.40 THEN 'MEDIUM'
+    ELSE 'LOW'
+  END                                                       AS model_risk_level,
+
+  CASE
+    WHEN f.is_fraud = 1 AND p.predicted_is_fraud = 1 THEN 'TP'
+    WHEN f.is_fraud = 0 AND p.predicted_is_fraud = 1 THEN 'FP'
+    WHEN f.is_fraud = 1 AND p.predicted_is_fraud = 0 THEN 'FN'
+    ELSE 'TN'
+  END                                                       AS prediction_outcome,
+
+  f.trans_timestamp >= c.eval_start                         AS is_eval_set
+
+FROM ${ref("fct_transactions_ml")} f
+LEFT JOIN ${ref("predict_fraud_scores")} p
+  ON f.trans_num = p.trans_num
+CROSS JOIN eval_cutoff c

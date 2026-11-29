@@ -1,0 +1,29 @@
+--חשיבות פיצ'רים
+config {
+  type: "table",
+  schema: "ml",
+  name: "feature_importance",
+  description: "חשיבות הפיצרים הגלובלית של המודל המאומן, המופקת באמצעות ML.GLOBAL_EXPLAIN. מחייב שהמודל אומן עם האפשרות enable_global_explain=TRUE. מזין את גרף העמודות האופקי במסך ניטור המודל ועונה על השאלה: על סמך מה בדיוק המודל מחליט?",
+  dependencies: ["train_fraud_model"],
+  tags: ["ml", "explainability", "looker"],
+  columns: {
+    feature:         "שם הפיצ'ר (העמודה) ששימש את המודל באימון",
+    attribution:     "ערך התרומה הגלובלי של הפיצ'ר — מידת ההשפעה המוחלטת שלו על החלטות המודל",
+    attribution_pct: "תרומת הפיצ'ר באחוזים מתוך סך כל התרומות — מאפשר השוואה נוחה וקריאה בגרף",
+    importance_rank: "דירוג הפיצ'ר לפי חשיבות, כאשר 1 הוא הפיצ'ר המשפיע ביותר",
+    is_top_driver:   "דגל בוליאני: האם הפיצ'ר נמצא בחמישייה המובילה — נוח לצביעה מודגשת בדשבורד"
+  },
+  assertions: {
+    uniqueKey: ["feature"],
+    nonNull: ["feature", "attribution"]
+  }
+}
+
+SELECT
+  feature,
+  attribution,
+  ROUND(SAFE_DIVIDE(attribution, SUM(attribution) OVER ()) * 100, 2) AS attribution_pct,
+  RANK() OVER (ORDER BY attribution DESC)                            AS importance_rank,
+  RANK() OVER (ORDER BY attribution DESC) <= 5                       AS is_top_driver
+FROM ML.GLOBAL_EXPLAIN(MODEL `fraud-detection-project-2026.ml.fraud_detection_model`)
+ORDER BY attribution DESC

@@ -1,0 +1,73 @@
+--עקומת ROC / ניתוח סף (Threshold tuning)
+--"זו אחת הווידג'טים הכי שימושיים עסקית: "אם אעלה את הסף מ-0.5 ל-0.8, כמה הונאות אפספס וכמה לקוחות תמימים אפסיק להטריד.
+config {
+  type: "table",
+  schema: "ml",
+  name: "roc_curve",
+  description: "נקודות עקומת ROC ועקומת Precision-Recall לכל סף החלטה אפשרי, המופקות באמצעות ML.ROC_CURVE. זהו המקור לווידגט כוונון הסף (Threshold Tuning) במסך ניטור המודל, שעונה על השאלה העסקית: אם נעלה את סף ההחלטה, כמה הונאות נפספס וכמה התראות שווא נחסוך?",
+  dependencies: ["train_fraud_model"],
+  tags: ["ml", "monitoring", "looker"],
+  columns: {
+    threshold:            "סף ההחלטה — ערך ההסתברות שמעליו עסקה מסומנת כהונאה. כל שורה בטבלה מייצגת תרחיש סף אחד",
+    recall:               "שיעור הגילוי בסף זה — איזה אחוז מההונאות ייתפס אם נעבוד עם הסף הזה",
+    false_positive_rate:  "שיעור ההתראות השקריות — איזה אחוז מהעסקאות התקינות יסומן בטעות כהונאה בסף זה",
+    precision_rate:       "דיוק ההתראות בסף זה — איזה אחוז מההתראות שיצאו יהיו הונאה אמיתית",
+    f1_score:             "הממוצע ההרמוני בין Precision ל-Recall בסף זה — מסייע לאתר את נקודת האיזון האופטימלית",
+    true_positives:       "מספר ההונאות שייתפסו בהצלחה בסף זה",
+    false_positives:      "מספר ההתראות השקריות שייווצרו בסף זה — מתורגם ישירות לעומס העבודה על מוקד הבדיקה",
+    true_negatives:       "מספר העסקאות התקינות שיאושרו כראוי בסף זה",
+    false_negatives:      "מספר ההונאות שיפוספסו בסף זה — ההפסד הכספי הישיר",
+    alerts_total:         "סך ההתראות שהמודל יוציא בסף זה (TP ועוד FP) — אומדן נפח העבודה התפעולי",
+    is_current_threshold: "דגל בוליאני: האם זהו הסף שבשימוש בפועל כיום (0.5) — מסמן את הנקודה הנוכחית על העקומה",
+    is_best_f1:           "דגל בוליאני: האם זהו הסף שמניב את ציון ה-F1 הגבוה ביותר — הסף המומלץ מבחינה סטטיסטית"
+  }, 
+  assertions: {
+    nonNull: ["threshold"]
+  }
+}
+
+WITH base AS (
+  SELECT
+    threshold,
+    recall,
+    false_positive_rate,
+    true_positives,
+    false_positives,
+    true_negatives,
+    false_negatives,
+    SAFE_DIVIDE(true_positives, true_positives + false_positives) AS precision_rate,
+    SAFE_DIVIDE(2 * true_positives,
+                2 * true_positives + false_positives + false_negatives) AS f1_score,
+    true_positives + false_positives AS alerts_total
+  FROM ML.ROC_CURVE(MODEL `fraud-detection-project-2026.ml.fraud_detection_model`)
+),
+
+best AS (
+  SELECT MAX(f1_score) AS max_f1 FROM base
+),
+
+-- איתור השורה שהסף שלה הכי קרוב ל-0.5, שהוא סף ברירת המחדל של המודל
+current_row AS (
+  SELECT threshold AS current_threshold
+  FROM base
+  ORDER BY ABS(threshold - 0.5)
+  LIMIT 1
+)
+
+SELECT
+  b.threshold,
+  b.recall,
+  b.false_positive_rate,
+  ROUND(b.precision_rate, 4) AS precision_rate,
+  ROUND(b.f1_score, 4)       AS f1_score,
+  b.true_positives,
+  b.false_positives,
+  b.true_negatives,
+  b.false_negatives,
+  b.alerts_total,
+  b.threshold = c.current_threshold AS is_current_threshold,
+  b.f1_score  = m.max_f1            AS is_best_f1
+FROM base b
+CROSS JOIN best m
+CROSS JOIN current_row c
+ORDER BY b.threshold

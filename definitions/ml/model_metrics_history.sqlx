@@ -1,0 +1,35 @@
+--היסטוריית מדדי מודל (לגרף איכות לאורך זמן)
+config {
+  type: "incremental",
+  schema: "ml",
+  name: "model_metrics_history",
+  description: "טבלת היסטוריה אינקרמנטלית. בכל ריצה של הצינור נוספת כאן שורה אחת עם מדדי הביצוע של המודל נכון לאותו רגע. זהו המקור לגרף 'איכות המודל לאורך זמן' במסך ניטור המודל, והכלי המרכזי לזיהוי סחיפת מודל (Model Drift).",
+  dependencies: ["train_fraud_model"],
+  tags: ["ml", "monitoring", "looker"],
+  bigquery: {
+    partitionBy: "DATE(evaluated_at)"
+  },
+  columns: {
+    evaluated_at: "חותמת הזמן המדויקת שבה בוצעה ההערכה — משמשת כציר ה-X בגרף המגמה",
+    evaluated_date: "תאריך ההערכה בלבד, לנוחות הסינון והקיבוץ בדשבורד",
+    model_name:   "שם המודל שהוערך — מאפשר לנטר בעתיד כמה מודלים מתחרים באותה טבלה",
+    precision:    "דיוק — איזה אחוז מהעסקאות שהמודל סימן כהונאה אכן היו הונאה. ערך נמוך פירושו הצפה של מוקד הבדיקה בהתראות שווא",
+    recall:       "שיעור הגילוי — איזה אחוז מכלל ההונאות האמיתיות המודל הצליח לתפוס. זהו המדד העסקי הקריטי ביותר",
+    accuracy:     "דיוק כללי — אחוז החיזויים הנכונים מכלל החיזויים. מדד מטעה בנתונים לא מאוזנים ולכן אין להסתמך עליו לבדו",
+    f1_score:     "הממוצע ההרמוני בין Precision ל-Recall — מדד מאוזן יחיד לאיכות המודל",
+    log_loss:     "פונקציית ההפסד הלוגריתמית — מודדת עד כמה ההסתברויות שהמודל נותן מכוילות. ככל שנמוך יותר, כך טוב יותר",
+    roc_auc:      "השטח מתחת לעקומת ה-ROC — יכולת ההפרדה הכללית של המודל בין הונאה לעסקה תקינה. 1.0 הוא מושלם, 0.5 שקול לניחוש אקראי"
+  }
+}
+
+SELECT
+  CURRENT_TIMESTAMP()        AS evaluated_at,
+  CURRENT_DATE()             AS evaluated_date,
+  'fraud_detection_model'    AS model_name,
+  precision,
+  recall,
+  accuracy,
+  f1_score,
+  log_loss,
+  roc_auc
+FROM ML.EVALUATE(MODEL `fraud-detection-project-2026.ml.fraud_detection_model`)

@@ -1,0 +1,75 @@
+--אגרגציה יומית (ביצועים)
+config {
+  type: "table",
+  schema: "marts",
+  name: "agg_daily_fraud",
+  description: "טבלת אגרגציה יומית מעל rpt_transactions_scored. שורה אחת לכל יום עסקים, הכוללת נפחים, הפסדים כספיים ומדדי ביצוע של המודל. נועדה להזין את גרפי המגמה בדשבורד במהירות ובעלות נמוכה, במקום לסרוק את טבלת העסקאות המלאה בכל רענון.",
+  dependencies: ["rpt_transactions_scored"],
+  tags: ["reporting", "looker"],
+  bigquery: {
+    partitionBy: "trans_date"
+  },
+  columns: {
+    trans_date:            "תאריך העסקאות (מפתח ייחודי — שורה אחת לכל יום)",
+    total_transactions:    "מספר העסקאות הכולל שבוצעו באותו יום",
+    total_amount:          "סך כל מחזור הכספים בדולרים באותו יום",
+    avg_amount:            "סכום העסקה הממוצע באותו יום",
+    fraud_count:           "מספר העסקאות שאומתו כהונאה בפועל באותו יום",
+    fraud_amount:          "סך הכסף בדולרים שהיה מעורב בעסקאות הונאה אמיתיות",
+    fraud_rate:            "שיעור ההונאות — היחס בין מספר ההונאות לסך העסקאות (ערך בין 0 ל-1)",
+    flagged_count:         "מספר העסקאות שהמודל סימן כחשודות באותו יום (נפח העבודה של מוקד הבדיקה)",
+    true_positives:        "הונאות אמיתיות שהמודל תפס בהצלחה (TP)",
+    false_positives:       "עסקאות תקינות שהמודל סימן בטעות כהונאה — התראות שווא (FP)",
+    false_negatives:       "הונאות אמיתיות שהמודל פספס לחלוטין (FN) — המדד המסוכן ביותר עסקית",
+    true_negatives:        "עסקאות תקינות שהמודל אישר כראוי (TN)",
+    detection_rate:        "שיעור הגילוי (Recall) — איזה אחוז מכלל ההונאות של אותו יום נתפס על ידי המודל",
+    precision_rate:        "דיוק ההתראות (Precision) — איזה אחוז מההתראות שהמודל הוציא היו הונאה אמיתית",
+    money_saved:           "סכום הכסף שנמנע הפסדו הודות לחסימת הונאות שזוהו נכון (סכום ה-TP)",
+    money_missed:          "סכום הכסף שדלף בפועל בגלל הונאות שהמודל פספס (סכום ה-FN)",
+    avg_fraud_probability: "ההסתברות הממוצעת להונאה שהמודל נתן לכלל העסקאות באותו יום — עלייה חדה עשויה להעיד על סחיפת מודל (Drift)"
+  },
+  assertions: {
+    uniqueKey: ["trans_date"],
+    nonNull: ["trans_date", "total_transactions"]
+  }
+}
+
+SELECT
+  trans_date,
+
+  -- ----- נפחים -----
+  COUNT(*)                                                      AS total_transactions,
+  SUM(amount)                                                   AS total_amount,
+  ROUND(AVG(amount), 2)                                         AS avg_amount,
+
+  -- ----- הונאות בפועל -----
+  SUM(is_fraud)                                                 AS fraud_count,
+  SUM(IF(is_fraud = 1, amount, 0))                              AS fraud_amount,
+  ROUND(SAFE_DIVIDE(SUM(is_fraud), COUNT(*)), 6)                AS fraud_rate,
+
+  -- ----- פעילות המודל -----
+  SUM(predicted_is_fraud)                                       AS flagged_count,
+  COUNTIF(prediction_outcome = 'TP')                            AS true_positives,
+  COUNTIF(prediction_outcome = 'FP')                            AS false_positives,
+  COUNTIF(prediction_outcome = 'FN')                            AS false_negatives,
+  COUNTIF(prediction_outcome = 'TN')                            AS true_negatives,
+
+  -- ----- מדדי איכות יומיים -----
+  ROUND(SAFE_DIVIDE(
+    COUNTIF(prediction_outcome = 'TP'),
+    COUNTIF(prediction_outcome = 'TP') + COUNTIF(prediction_outcome = 'FN')
+  ), 4)                                                         AS detection_rate,
+
+  ROUND(SAFE_DIVIDE(
+    COUNTIF(prediction_outcome = 'TP'),
+    COUNTIF(prediction_outcome = 'TP') + COUNTIF(prediction_outcome = 'FP')
+  ), 4)                                                         AS precision_rate,
+
+  -- ----- השפעה כספית -----
+  SUM(IF(prediction_outcome = 'TP', amount, 0))                 AS money_saved,
+  SUM(IF(prediction_outcome = 'FN', amount, 0))                 AS money_missed,
+
+  ROUND(AVG(fraud_probability), 4)                              AS avg_fraud_probability
+
+FROM ${ref("rpt_transactions_scored")}
+GROUP BY trans_date
